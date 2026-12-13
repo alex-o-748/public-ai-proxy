@@ -55,7 +55,6 @@ paths:
         - `?fetch=<url>&page=<n>` — same as above but returns only page *n*
           of a PDF (1-indexed).
         - `?ping` — returns basic reachability / CORS debug information.
-        - `?neon=test` — verifies the Neon database connection.
 
         Exactly one of these parameter combinations should be provided.
       parameters:
@@ -85,14 +84,6 @@ paths:
           required: false
           schema:
             type: string
-        - name: neon
-          in: query
-          description: >
-            Set to `test` to run a Neon database connectivity check.
-          required: false
-          schema:
-            type: string
-            enum: [test]
       responses:
         '200':
           description: >
@@ -104,7 +95,6 @@ paths:
                   - $ref: '#/components/schemas/FetchHtmlResponse'
                   - $ref: '#/components/schemas/FetchPdfResponse'
                   - $ref: '#/components/schemas/PingResponse'
-                  - $ref: '#/components/schemas/NeonTestResponse'
         '400':
           $ref: '#/components/responses/BadRequest'
         '429':
@@ -140,7 +130,8 @@ paths:
         cross-origin requests.
 
         Fire-and-forget: the response is always `200 ok`. An oversized body, an
-        unparseable body, or a failed insert is dropped silently rather than
+        unparseable body, a request over the per-IP limit (60 a minute, shared
+        with `/feedback`), or a failed insert is dropped silently rather than
         reported, so a `200` confirms receipt only — never that a row was
         written.
       requestBody:
@@ -327,31 +318,6 @@ components:
           description: Whether the request origin is in the allowlist.
           example: true
 
-    NeonTestResponse:
-      type: object
-      description: Result of a Neon database connectivity check.
-      required:
-        - ok
-      properties:
-        ok:
-          type: boolean
-        result:
-          type: object
-          description: Present when `ok` is `true`.
-          required:
-            - server_time
-            - db
-          properties:
-            server_time:
-              type: string
-              format: date-time
-            db:
-              type: string
-              description: Database name.
-        error:
-          type: string
-          description: Error message when `ok` is `false`.
-
     # ── Verification logging ───────────────────────────────────────────────────
 
     VerificationLogRequest:
@@ -507,7 +473,9 @@ components:
             $ref: '#/components/schemas/ErrorResponse'
 
     RateLimited:
-      description: Rate limit exceeded (20 requests per 60 seconds per IP).
+      description: >
+        Rate limit exceeded, per IP: 20 requests per 60 seconds for chat
+        completions and Tavily, 60 per 60 seconds for `?fetch=`.
       content:
         application/json:
           schema:

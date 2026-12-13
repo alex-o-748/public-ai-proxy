@@ -7,12 +7,12 @@ A Cloudflare Worker that proxies requests to the [PublicAI](https://publicai.co)
 - **API Proxying** — Forwards chat completion requests to PublicAI's `/v1/chat/completions` endpoint
 - **HuggingFace Proxy** — `/hf` route proxies to HuggingFace Inference Providers (`router.huggingface.co`) with a model allowlist
 - **Lift Wing Proxy** — `/liftwing` route proxies to Wikimedia's Lift Wing LLM service (`api.wikimedia.org`), which hosts open-weight Qwen models with an OpenAI-compatible API
-- **Rate Limiting** — Per-IP rate limiting (20 requests/minute) using in-memory buckets
+- **Rate Limiting** — Per-IP rate limiting using in-memory buckets: 20 requests/minute for the LLM and Tavily routes, 60/minute for `?fetch=`, and 60/minute for `/log` and `/feedback` together
 - **CORS** — Configured for Wikipedia origins (`en.wikipedia.org`, `www.wikipedia.org`, `commons.wikimedia.org`)
 - **Verification Logging** — `/log` endpoint records citation verification results to a Neon PostgreSQL database
 - **Feedback** — `/feedback` endpoint records user ratings and verdict corrections to a Neon PostgreSQL database
 - **URL Fetching** — `?fetch=<url>` extracts text content from external pages (scripts, styles, nav stripped; 100k char limit)
-- **Debug Endpoints** — `?ping` for reachability checks, `?neon=test` for database connectivity
+- **Debug Endpoint** — `?ping` for reachability checks
 
 ## Endpoints
 
@@ -27,7 +27,6 @@ A Cloudflare Worker that proxies requests to the [PublicAI](https://publicai.co)
 | `POST` | `/feedback` | Logs a user rating or verdict correction for a check |
 | `GET` | `/?fetch=<url>` | Fetches and extracts text content from a URL |
 | `GET` | `/?ping` | Returns timestamp, IP, and CORS status |
-| `GET` | `/?neon=test` | Tests the Neon database connection |
 
 ## Setup
 
@@ -208,6 +207,9 @@ ever records a username or IP address.
   `500` on a genuine insert failure. A single `check_id` can have multiple
   feedback rows (e.g. a thumbs-down followed by a separate corrected-verdict
   row) — these are never merged or upserted.
+- **Rate limit** — 60 requests a minute per IP, for `/log` and `/feedback`
+  together. Over the limit, `/log` still answers `200` but writes nothing;
+  `/feedback` answers `429`.
 
 Update the allowlists in `src/index.js` (`KIND_VALUES`, `VERDICT_VALUES`) if
 the client adds new `kind` or verdict values.
