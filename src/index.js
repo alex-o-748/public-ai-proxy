@@ -5,8 +5,38 @@ import { decodeHtml } from "./charset.js";
 const RATE_LIMIT = 20;        // requests
 const WINDOW_MS = 60_000;    // per minute
 
-// Best-effort per-IP buckets (free, in-memory)
+// Best-effort per-IP buckets (free, in-memory, per isolate)
 const ipBuckets = new Map();
+
+// ?fetch= and the telemetry endpoints (/log, /feedback) have their own
+// buckets, so a page with many citations can't starve the LLM calls and
+// vice versa. Both are a few times the LLM limit: each check makes about
+// one fetch and one log write per LLM call.
+const FETCH_RATE_LIMIT = 60;      // per minute
+const TELEMETRY_RATE_LIMIT = 60;  // per minute, /log and /feedback together
+const fetchBuckets = new Map();
+const telemetryBuckets = new Map();
+
+// Above this many IPs, expired buckets are dropped so the maps can't grow
+// for the life of the isolate.
+const MAX_BUCKETS = 10_000;
+
+// Counts one request from `ip` and says whether it is over `limit` for the
+// current window.
+function overLimit(buckets, ip, limit, windowMs, now) {
+  if (buckets.size > MAX_BUCKETS) {
+    for (const [key, b] of buckets) {
+      if (now - b.start > windowMs) buckets.delete(key);
+    }
+  }
+  let bucket = buckets.get(ip);
+  if (!bucket || now - bucket.start > windowMs) {
+    bucket = { count: 0, start: now };
+  }
+  bucket.count++;
+  buckets.set(ip, bucket);
+  return bucket.count > limit;
+}
 
 // ===== HuggingFace proxy settings =====
 const HF_ALLOWED_MODELS = new Set([
@@ -236,6 +266,8 @@ export default {
     }
 
     const url = new URL(request.url);
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    const now = Date.now();
 
     // Preflight — /log and /feedback need open CORS since they're called from Wikipedia
     if (request.method === "OPTIONS") {
@@ -265,35 +297,10 @@ export default {
         timestamp: new Date().toISOString(),
         origin: origin || '(none)',
         ip: request.headers.get('CF-Connecting-IP') || '(unknown)',
-        corsAllowed: allowedOrigins.includes(origin),
+        corsAllowed: isAllowedOrigin,
       }, null, 2), {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' }
       });
-    }
-
-    // DEBUG: Test Neon connection — visit ?neon=test in your browser
-    // Remove this block once logging is confirmed working
-    if (request.method === 'GET' && url.searchParams.get('neon') === 'test') {
-      if (!env.DATABASE_URL) {
-        return new Response(JSON.stringify({ error: "DATABASE_URL secret is not set" }), {
-          status: 500,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-        });
-      }
-      try {
-        const result = await queryNeon(
-          env.DATABASE_URL,
-          "SELECT NOW() AS server_time, current_database() AS db"
-        );
-        return new Response(JSON.stringify({ ok: true, result }), {
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-        });
-      } catch (e) {
-        return new Response(JSON.stringify({ ok: false, error: e.message }), {
-          status: 500,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-        });
-      }
     }
 
     // ===== /log endpoint — write verification results to Neon =====
@@ -303,6 +310,10 @@ export default {
     // bounding what we try to write, not about failing the request).
     if (url.pathname === '/log' && request.method === 'POST') {
       const logCors = { 'Access-Control-Allow-Origin': '*' };
+      // Over the limit is dropped like any other bad row, still with 'ok'.
+      if (overLimit(telemetryBuckets, ip, TELEMETRY_RATE_LIMIT, WINDOW_MS, now)) {
+        return new Response('ok', { headers: logCors });
+      }
       const raw = await request.text();
       if (raw.length > TELEMETRY_MAX_BODY_BYTES) {
         return new Response('ok', { headers: logCors });
@@ -353,6 +364,9 @@ export default {
     // as a 500 rather than swallowed.
     if (url.pathname === '/feedback' && request.method === 'POST') {
       const feedbackCors = { 'Access-Control-Allow-Origin': '*' };
+      if (overLimit(telemetryBuckets, ip, TELEMETRY_RATE_LIMIT, WINDOW_MS, now)) {
+        return jsonError(429, "Too many requests", feedbackCors);
+      }
       const { body, errorResponse } = await readJsonBody(request, feedbackCors);
       if (errorResponse) return errorResponse;
 
@@ -391,8 +405,21 @@ export default {
       const targetUrl = url.searchParams.get('fetch');
       const pageParam = url.searchParams.get('page'); // optional: specific page number (1-indexed)
 
-      // Basic validation
-      if (!targetUrl || !targetUrl.startsWith('http')) {
+      if (overLimit(fetchBuckets, ip, FETCH_RATE_LIMIT, WINDOW_MS, now)) {
+          return new Response(JSON.stringify({ error: 'Too many requests' }), {
+              status: 429,
+              headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+          });
+      }
+
+      // Basic validation: an absolute http(s) URL only.
+      let parsedTarget;
+      try {
+          parsedTarget = new URL(targetUrl);
+      } catch {
+          parsedTarget = null;
+      }
+      if (!parsedTarget || (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:')) {
           return new Response(JSON.stringify({ error: 'Invalid URL' }), {
               status: 400,
               headers: { ...corsHeaders, 'Content-Type': 'application/json' }
@@ -487,18 +514,7 @@ export default {
     }
 
     // ===== RATE LIMITING =====
-    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-    const now = Date.now();
-
-    let bucket = ipBuckets.get(ip);
-    if (!bucket || now - bucket.start > WINDOW_MS) {
-      bucket = { count: 0, start: now };
-    }
-
-    bucket.count++;
-    ipBuckets.set(ip, bucket);
-
-    if (bucket.count > RATE_LIMIT) {
+    if (overLimit(ipBuckets, ip, RATE_LIMIT, WINDOW_MS, now)) {
       return new Response("Too many requests", {
         status: 429,
         headers: cors
@@ -542,11 +558,7 @@ export default {
         if (!env.TAVILY_API_KEY || (remaining !== null && remaining < tavilyCost(body))) {
           return noFreeCredits("No free web searches left", cors);
         }
-        let b = tavilySharedBuckets.get(ip);
-        if (!b || now - b.start > TAVILY_SHARED_WINDOW_MS) b = { count: 0, start: now };
-        b.count++;
-        tavilySharedBuckets.set(ip, b);
-        if (b.count > TAVILY_SHARED_PER_IP) {
+        if (overLimit(tavilySharedBuckets, ip, TAVILY_SHARED_PER_IP, TAVILY_SHARED_WINDOW_MS, now)) {
           return jsonError(429, "Too many free searches this hour; try again later or add your own Tavily key", cors);
         }
         body = tavilySharedBody(body);
